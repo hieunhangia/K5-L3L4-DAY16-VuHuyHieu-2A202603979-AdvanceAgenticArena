@@ -79,16 +79,90 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_lines = observed.splitlines()
+
+        def _in_observed_line(text: str) -> bool:
+            return bool(text) and any(text in line for line in observed_lines)
+
+        def _matching_observed_doc_ids(text: str) -> list[str]:
+            if ctx.corpus is None or not text:
+                return []
+            matches: list[str] = []
+            for doc in ctx.corpus.docs:
+                if doc.body in observed and any(text in line for line in doc.body.splitlines()):
+                    matches.append(doc.doc_id)
+            return matches
+
+        def _split_fused(text: str) -> list[dict] | None:
+            sep = " và "
+            start = 0
+            while True:
+                idx = text.find(sep, start)
+                if idx == -1:
+                    return None
+                left = text[:idx].strip()
+                right = text[idx + len(sep) :].strip()
+                if len(left) >= 12 and len(right) >= 12:
+                    left_docs = _matching_observed_doc_ids(left)
+                    right_docs = _matching_observed_doc_ids(right)
+                    for doc_l in left_docs:
+                        for doc_r in right_docs:
+                            if doc_l != doc_r:
+                                return [
+                                    {"text": left, "doc_id": doc_l},
+                                    {"text": right, "doc_id": doc_r},
+                                ]
+                start = idx + len(sep)
+
+        kept: list[dict] = []
+        dropped = 0
+        split_contradiction = False
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                dropped += 1
+                continue
+            if _in_observed_line(text):
+                kept.append(dict(claim))
+                continue
+            parts = _split_fused(text)
+            if parts is not None:
+                kept.extend(parts)
+                split_contradiction = True
+            else:
+                dropped += 1
+
+        out = dict(report)
+        if not kept:
+            out["abstain"] = True
+            out["claims"] = []
+            out["citations"] = []
+            out["answer"] = (
+                "Không đủ căn cứ xác thực từ các tài liệu đã đọc để trả lời câu hỏi này."
+            )
+        else:
+            out["claims"] = kept
+            out["citations"] = sorted(
+                {
+                    c["doc_id"]
+                    for c in kept
+                    if isinstance(c.get("doc_id"), str) and c["doc_id"]
+                }
+            )
+            if split_contradiction:
+                out["abstain"] = True
+
+        ctx.state["critic_kept"] = len(kept)
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_split"] = split_contradiction
+        return out
